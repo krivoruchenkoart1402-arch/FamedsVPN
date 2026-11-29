@@ -1,0 +1,26 @@
+from pathlib import Path
+
+path = Path("/mnt/data/.gitignore")
+path.write_text(
+    "# Secrets and local environment\n"
+    ".env\n"
+    ".env.*\n"
+    "!.env.example\n"
+    "\n"
+    "# Python cache and virtual environments\n"
+    "__pycache__/\n"
+    "*.py[cod]\n"
+    ".venv/\n"
+    "venv/\n"
+    "\n"
+    "# Local database files\n"
+    "*.sqlite3\n"
+    "*.db\n"
+    "\n"
+    "# Editor and OS files\n"
+    ".DS_Store\n"
+    ".idea/\n"
+    ".vscode/\n",
+    encoding="utf-8",
+)
+print(f"Файл создан: {path}")
