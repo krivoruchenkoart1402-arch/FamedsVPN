@@ -24,7 +24,6 @@ DESCRIPTION = "Автовыдача Robux через GamePass покупател
 VERSION = "1.0.0"
 
 log = logging.getLogger("playerok.autorobux")
-PLUGIN_DIR = Path(os.getenv("PLUGIN_DIR", "/data/plugins"))
 DB_PATH = os.getenv("DB_PATH", "/data/playerok_universal.sqlite3")
 ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or "0")
 ROBLOX_COOKIES_ENV = "ROBLOX_COOKIES_JSON"
@@ -247,31 +246,9 @@ def _finish_order(deal_id, state, note):
         con.commit()
 
 
-def _subscription_active(uid):
-    try:
-        with sqlite3.connect(DB_PATH, timeout=10) as con:
-            row = con.execute(
-                "SELECT plan, expires_at FROM subscriptions "
-                "WHERE telegram_id=?",
-                (uid,)
-            ).fetchone()
-
-        if not row:
-            return False
-
-        plan, expiry = row
-        return (
-            str(plan).lower()
-            not in ("пробный период", "trial", "free", "")
-            and float(expiry) > time.time()
-        )
-    except Exception:
-        log.exception("Subscription check failed")
-        return False
-
-
 def _allowed(uid, services):
     return services.is_admin(uid)
+
 
 def _keyboard(enabled):
     kb = InlineKeyboardBuilder()
@@ -323,17 +300,14 @@ async def setup(dp, services):
     @dp.message(Command("autorobux"))
     async def autorobux_command(m: Message):
         if not _allowed(m.from_user.id, services):
-            return await m.answer(
-                "AutoRobux доступен владельцу аккаунта "
-                "при активной платной подписке."
-            )
+            return await m.answer("Доступ только администратору.")
         await _show_menu(m, services, m.from_user.id)
 
     @dp.callback_query(F.data == "autorobux:menu")
     async def autorobux_menu(c: CallbackQuery):
         if not _allowed(c.from_user.id, services):
             return await c.answer(
-                "Нужна активная платная подписка.",
+                "Доступ только администратору.",
                 show_alert=True
             )
         await _show_menu(c.message, services, c.from_user.id)
@@ -343,7 +317,7 @@ async def setup(dp, services):
     async def autorobux_toggle(c: CallbackQuery):
         if not _allowed(c.from_user.id, services):
             return await c.answer(
-                "Нужна активная платная подписка.",
+                "Доступ только администратору.",
                 show_alert=True
             )
 
@@ -364,7 +338,7 @@ async def setup(dp, services):
     async def autorobux_plugin_open(c: CallbackQuery):
         if not _allowed(c.from_user.id, services):
             return await c.answer(
-                "Нужна активная платная подписка.",
+                "Доступ только администратору.",
                 show_alert=True
             )
         await _show_menu(c.message, services, c.from_user.id)
@@ -548,7 +522,7 @@ async def setup(dp, services):
 async def open_menu(callback, services):
     if not _allowed(callback.from_user.id, services):
         await callback.answer(
-            "Нужна активная платная подписка.",
+            "Доступ только администратору.",
             show_alert=True
         )
         return
