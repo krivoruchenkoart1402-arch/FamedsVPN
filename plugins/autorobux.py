@@ -271,11 +271,7 @@ def _subscription_active(uid):
 
 
 def _allowed(uid, services):
-    return bool(
-        services.is_admin(uid)
-        and _subscription_active(uid)
-    )
-
+    return services.is_admin(uid)
 
 def _keyboard(enabled):
     kb = InlineKeyboardBuilder()
