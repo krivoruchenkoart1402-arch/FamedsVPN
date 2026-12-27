@@ -1,4 +1,5 @@
-import asyncio, importlib.util, logging, os, sqlite3, shutil, html
+import asyncio, importlib.util, inspect, logging, os, sqlite3, shutil, html
+from collections import Counter
 from pathlib import Path
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
@@ -6,6 +7,8 @@ from aiogram.types import Message, CallbackQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from cryptography.fernet import Fernet, InvalidToken
 from PlayerokAPI import Account, EventType, MessageEvent
+from PlayerokAPI.exceptions import ForbiddenError
+from PlayerokAPI.enums import ItemDealDirection
 from PlayerokAPI.types import Page, ItemProfile
 import json, uuid, hashlib, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
@@ -18,10 +21,7 @@ FERNET_KEY = os.getenv("FERNET_KEY", "").strip()
 DB_PATH = os.getenv("DB_PATH", "/data/playerok_universal.sqlite3")
 PLUGIN_DIR = Path(os.getenv("PLUGIN_DIR", "/data/plugins"))
 PLUGIN_DIR.mkdir(parents=True, exist_ok=True)
-_bundled_plugins = Path(__file__).parent / "plugins"
-for _sample in _bundled_plugins.glob("*.py"):
-    if _sample.name != "__init__.py" and not (PLUGIN_DIR / _sample.name).exists():
-        shutil.copy2(_sample, PLUGIN_DIR / _sample.name)
+BUNDLED_PLUGIN_DIR = Path(__file__).parent / "plugins"
 dp = Dispatcher()
 waiting_key = set()
 plugin_modules = []
@@ -129,6 +129,7 @@ def menu(uid=None):
         ("💎 Подписка", "subscription"),
         ("👤 Профиль и баланс", "profile"),
         ("📦 Мои объявления", "items"),
+        ("💰 Мои продажи", "sales"),
         ("⏫ Поднятие", "raise_selected"),
         ("📡 Мониторинг", "monitoring"),
         ("📊 Статистика", "stats"),
@@ -137,7 +138,7 @@ def menu(uid=None):
         ("🔑 Подключить / сменить ключ", "connect"),
         ("🔌 Отключить аккаунт", "disconnect")
     ]: kb.button(text=title, callback_data=data)
-    kb.adjust(2, 2, 2, 2, 2)
+    kb.adjust(2, 2, 2, 2, 2, 1)
     return kb.as_markup()
 
 
@@ -208,10 +209,17 @@ async def get_authenticated_viewer_id(acc):
     return str(viewer["id"])
 
 
-async def get_my_items_from_account(acc):
-    """Получить только активные объявления аккаунта через авторизованный GraphQL."""
-    user_id = await get_authenticated_viewer_id(acc)
+def item_status(item):
+    status = getattr(item, "status", None)
+    return (
+        getattr(status, "value", None)
+        or getattr(status, "name", None)
+        or str(status or "")
+    ).upper()
 
+
+async def fetch_listings(acc, item_filter):
+    """Все страницы объявлений по фильтру."""
     query = """
     query Items($filter: ItemFilter, $pagination: Pagination, $sort: Sort) {
         items(filter: $filter, pagination: $pagination, sort: $sort) {
@@ -234,7 +242,7 @@ async def get_my_items_from_account(acc):
         data = await acc.graphql.execute(
             query,
             {
-                "filter": {"userId": user_id, "status": "APPROVED"},
+                "filter": item_filter,
                 "pagination": {"first": 24, "after": cursor},
                 "sort": None,
             },
@@ -250,19 +258,40 @@ async def get_my_items_from_account(acc):
         seen_cursors.add(next_cursor)
         cursor = next_cursor
 
+    return result
+
+
+async def get_my_items_from_account(acc):
+    """Получить только активные объявления аккаунта через авторизованный GraphQL."""
+    user_id = await get_authenticated_viewer_id(acc)
+    result = await fetch_listings(acc, {"userId": user_id, "status": "APPROVED"})
     # Fail closed: показываем только явно подтверждённый APPROVED.
     unique = {}
     for item in result:
         item_id = getattr(item, "id", None)
-        status = getattr(item, "status", None)
-        status_value = (
-            getattr(status, "value", None)
-            or getattr(status, "name", None)
-            or str(status or "")
-        ).upper()
-        if item_id and status_value == "APPROVED":
+        if item_id and item_status(item) == "APPROVED":
             unique[str(item_id)] = item
     return list(unique.values())
+
+
+async def log_listing_audit(api_key):
+    """Разовая проверка в логах: сколько всего объявлений и сколько из них показываются."""
+    async with Account(api_key=api_key) as acc:
+        user_id = await get_authenticated_viewer_id(acc)
+        everything = await fetch_listings(acc, {"userId": user_id})
+        shown = await get_my_items_from_account(acc)
+    log.info("Listing audit: all statuses=%s; shown=%s with statuses=%s",
+             dict(Counter(item_status(x) for x in everything)), len(shown),
+             dict(Counter(item_status(x) for x in shown)))
+
+
+async def search_sales(acc, first):
+    """Продажи текущего аккаунта: фильтр по своему userId и направлению OUT."""
+    user_id = await get_authenticated_viewer_id(acc)
+    return await acc.deals.search(
+        filter={"userId": user_id, "direction": ItemDealDirection.OUT.value},
+        first=first,
+    )
 
 def selected_item_ids():
     try:
@@ -648,40 +677,38 @@ async def profile(c: CallbackQuery):
 @dp.callback_query(F.data == "sales")
 async def sales(c: CallbackQuery):
     if not is_admin(c.from_user.id): return await c.answer("Нет доступа", show_alert=True)
+    await c.answer("Загружаю продажи…")
     try:
-        async with Account(api_key=get_key(c.from_user.id)) as acc:
-            from PlayerokAPI.enums import ItemDealDirection
-            page = await acc.deals.search(
-                filter={"direction": ItemDealDirection.OUT.value},
-                first=10,
-            )
-            rows = []
-            for deal in page:
-                item = getattr(deal, "item", None)
-                transaction = getattr(deal, "transaction", None)
-                item_name = html.escape(str(getattr(item, "name", "Товар")))
-                deal_status = html.escape(str(getattr(deal, "status", "?")))
-                price = getattr(transaction, "value", None)
-                rows.append(f"• {item_name} — {deal_status} — {money(price)}")
-        await c.message.answer("<b>Последние продажи</b>\n" + ("\n".join(rows) if rows else "Продаж пока нет."), parse_mode="HTML", reply_markup=menu())
-        await c.answer()
+        key = get_key(c.from_user.id)
+        if not key:
+            await c.message.answer("Сначала подключи аккаунт Playerok.", reply_markup=menu())
+            return
+        async with Account(api_key=key) as acc:
+            page = await search_sales(acc, 10)
+        rows = []
+        for deal in page:
+            item = getattr(deal, "item", None)
+            transaction = getattr(deal, "transaction", None)
+            item_name = html.escape(str(getattr(item, "name", "Товар")))
+            deal_status = html.escape(_enum_text(getattr(deal, "status", None)) or "?")
+            price = getattr(transaction, "value", None)
+            rows.append(f"• {item_name} — {deal_status} — {money(price)}")
+        await c.message.answer(
+            "<b>Последние продажи</b>\n" + ("\n".join(rows) if rows else "Продаж пока нет."),
+            parse_mode="HTML", reply_markup=menu())
+    except ForbiddenError as exc:
+        log.warning("Sales request forbidden: url=%s status=%s message=%s",
+                    exc.url, exc.status_code, exc.message)
+        await c.message.answer(
+            "⛔ Playerok запретил доступ к продажам по API (HTTP 403).\n"
+            "Это не пустой список: продажи посмотреть через бота сейчас нельзя. "
+            "Проверь их на сайте Playerok или напиши в поддержку площадки.",
+            reply_markup=menu())
     except Exception as exc:
         log.exception("Sales request failed")
-        error_text = str(exc)
-        if "403" in error_text or "Forbidden" in type(exc).__name__:
-            message = (
-                "Playerok отклонил запрос раздела «Мои продажи» (HTTP 403). "
-                "Вызов acc.deals.search() с направлением OUT не получил доступ от площадки. "
-                "Список не подменён пустым: проверь доступ API-ключа к продажам "
-                "или обратись в поддержку Playerok. Обходить ограничение нельзя."
-            )
-        else:
-            message = (
-                f"Не удалось загрузить продажи ({type(exc).__name__}). "
-                "Список не подменён пустым. Попробуй позже или обратись к администратору."
-            )
-        await c.message.answer(message, reply_markup=menu())
-        await c.answer("Ошибка")
+        await c.message.answer(
+            f"Не удалось загрузить продажи ({type(exc).__name__}). "
+            "Список не подменён пустым. Попробуй позже.", reply_markup=menu())
 
 @dp.callback_query(F.data == "home")
 async def go_home(c: CallbackQuery):
@@ -1182,9 +1209,9 @@ async def autoresponder_worker(uid: int, bot: Bot):
                 break
             async with Account(api_key=key) as acc:
                 viewer_id = await get_authenticated_viewer_id(acc)
-                listener = acc.listener(events=[EventType.NEW_MESSAGE])
+                # У сообщения из WebSocket-подписки нет chat_id, поэтому опрашиваем чаты.
+                poller = acc.polling(interval=10)
 
-                @listener.on(EventType.NEW_MESSAGE)
                 async def on_message(event: MessageEvent):
                     message = event.message
                     if (message is None or not message.chat_id or message.is_system
@@ -1219,8 +1246,10 @@ async def autoresponder_worker(uid: int, bot: Bot):
                     except Exception:
                         log.exception("Auto-reply send failed for chat %s", chat_id)
 
-                log.info("Auto-responder listener started for Telegram admin %s", uid)
-                await listener.run()
+                log.info("Auto-responder polling started for Telegram admin %s", uid)
+                async for event in poller.events():
+                    if event.type == EventType.NEW_MESSAGE:
+                        await on_message(event)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1399,11 +1428,18 @@ async def account_events_worker(bot: Bot):
 async def listing_monitor_worker(bot: Bot):
     """Compare active listing snapshots and report changes without editing listings."""
     seeded = False
+    audited = False
     while True:
         try:
             if setting("listing_monitor_enabled", "1") == "1":
                 key = get_key(ADMIN_ID) if ADMIN_ID else None
                 if key:
+                    if not audited:
+                        audited = True
+                        try:
+                            await log_listing_audit(key)
+                        except Exception:
+                            log.exception("Listing audit failed")
                     products = await get_my_items(key)
                     current = {}
                     for item in products:
@@ -1458,15 +1494,15 @@ async def listing_monitor_worker(bot: Bot):
 async def review_poll_worker(bot: Bot):
     """Fallback review detection by inspecting recent outgoing deals when review data is exposed."""
     while True:
+        delay = 600
         try:
             if setting("deal_notifications_enabled", "1") == "1":
                 key = get_key(ADMIN_ID) if ADMIN_ID else None
                 if key:
-                    from PlayerokAPI.enums import ItemDealDirection
                     async with Account(api_key=key) as acc:
-                        page = await acc.deals.search(
-                            filter={"direction": ItemDealDirection.OUT.value}, first=30
-                        )
+                        page = await search_sales(acc, 30)
+                        log.info("Sales query OK: %s deals, directions=%s", len(page),
+                                 dict(Counter(_enum_text(_value(d, "direction")) for d in page)))
                         for deal in page:
                             review = _value(deal, "review") or _value(deal, "testimonial")
                             deal_id = _value(deal, "id")
@@ -1484,10 +1520,15 @@ async def review_poll_worker(bot: Bot):
                                 status=_enum_text(_value(deal, "status")), details=review_text)
         except asyncio.CancelledError:
             raise
+        except ForbiddenError as exc:
+            # Площадка запретила запрос: не долбим её повторами каждые 10 минут.
+            log.warning("Sales query forbidden: url=%s status=%s message=%s",
+                        exc.url, exc.status_code, exc.message)
+            delay = 6 * 3600
         except Exception as exc:
             # Some Playerok accounts/API permissions may not expose the sales list.
             log.warning("Review polling unavailable (%s)", type(exc).__name__)
-        await asyncio.sleep(600)
+        await asyncio.sleep(delay)
 
 async def daily_stats_worker(bot: Bot):
     """Send one UTC daily summary and persist the last sent date."""
@@ -1519,7 +1560,29 @@ async def daily_stats_worker(bot: Bot):
             log.exception("Daily statistics worker failed")
         await asyncio.sleep(60)
 
-def load_plugins(dp, services):
+def sync_bundled_plugins():
+    """Копировать плагины из репозитория в том, когда файл в репозитории изменился.
+
+    Прежняя копия сохраняется рядом как *.py.bak (такие файлы не загружаются).
+    Плагин, загруженный через Telegram, не трогается, пока не изменится версия в репозитории.
+    """
+    for sample in BUNDLED_PLUGIN_DIR.glob("*.py"):
+        if sample.name == "__init__.py":
+            continue
+        digest = hashlib.sha256(sample.read_bytes()).hexdigest()
+        marker = f"bundled_plugin_sha:{sample.name}"
+        target = PLUGIN_DIR / sample.name
+        if target.exists():
+            if setting(marker, "") == digest:
+                continue
+            if target.read_bytes() != sample.read_bytes():
+                shutil.copy2(target, target.with_name(target.name + ".bak"))
+                log.info("Updating bundled plugin %s (old copy saved as .bak)", sample.name)
+        shutil.copy2(sample, target)
+        set_setting(marker, digest)
+
+
+async def load_plugins(dp, services):
     global plugin_services
     plugin_services = services
     plugin_registry.clear()
@@ -1541,7 +1604,9 @@ def load_plugins(dp, services):
             if not callable(setup):
                 raise ValueError("plugin must export setup(dp, services)")
 
-            setup(dp, services)
+            result = setup(dp, services)
+            if inspect.isawaitable(result):
+                await result
             plugin_registry[plugin_key(path.name)] = module
             plugin_modules.append(path.name)
             log.info("Loaded plugin: %s", path.name)
@@ -1555,7 +1620,8 @@ async def main():
     db().close()
     bot = Bot(BOT_TOKEN)
     services = Services(bot)
-    load_plugins(dp, services)
+    sync_bundled_plugins()
+    await load_plugins(dp, services)
     if ADMIN_ID and setting("autoresponder", "0") == "1" and get_key(ADMIN_ID):
         start_autoresponder(ADMIN_ID, bot)
     reminder_task = asyncio.create_task(raise_reminder_worker(bot))
