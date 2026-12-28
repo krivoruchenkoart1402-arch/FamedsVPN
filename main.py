@@ -12,6 +12,7 @@ from PlayerokAPI.enums import ItemDealDirection
 from PlayerokAPI.types import Page, ItemProfile
 import json, uuid, hashlib, urllib.request, urllib.error
 import email_login
+from site_session import SessionStore
 from datetime import datetime, timedelta, timezone
 
 logging.basicConfig(level=logging.INFO)
@@ -29,6 +30,8 @@ plugin_modules = []
 plugin_registry = {}
 plugin_services = None
 autoresponder_tasks = {}
+# Вместо ключа: «работать через email-сессию». Сами cookie лежат в SessionStore.
+EMAIL_SESSION = "email-session"
 
 def db():
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
@@ -82,7 +85,21 @@ def cipher():
 
 def is_admin(uid): return bool(ADMIN_ID and uid == ADMIN_ID)
 
+sessions = SessionStore(db, lambda: cipher())
+
+def open_account(key):
+    """Клиент Playerok для credential из get_key: email-сессия или API-ключ."""
+    if key == EMAIL_SESSION:
+        acc = sessions.account(ADMIN_ID)
+        if acc is None:
+            raise RuntimeError("Playerok account is not connected")
+        return acc
+    return Account(api_key=key)
+
 def get_key(uid):
+    """Чем работать с Playerok. Email-сессия важнее сохранённого API-ключа."""
+    if uid == ADMIN_ID and sessions.exists(uid):
+        return EMAIL_SESSION
     with db() as c:
         row = c.execute("SELECT encrypted_key FROM account WHERE telegram_id=?", (uid,)).fetchone()
     return cipher().decrypt(row[0]).decode() if row else None
@@ -110,7 +127,7 @@ class Services:
     async def account(self, uid):
         key = get_key(uid)
         if not key: raise RuntimeError("Playerok account is not connected")
-        return Account(api_key=key)
+        return open_account(key)
     def setting(self, name, default="0"): return setting(name, default)
     def set_setting(self, name, value): set_setting(name, value)
     def is_admin(self, uid): return is_admin(uid)
@@ -137,7 +154,7 @@ def menu(uid=None):
         ("🧩 Плагины", "plugins"),
         ("⚙️ Настройки", "settings"),
         ("📧 Вход по email", "email_menu"),
-        ("🔑 Подключить / сменить ключ", "connect"),
+        ("🔑 API-ключ (запасной)", "connect"),
         ("🔌 Отключить аккаунт", "disconnect")
     ]: kb.button(text=title, callback_data=data)
     kb.adjust(2, 2, 2, 2, 2, 2)
@@ -146,7 +163,7 @@ def menu(uid=None):
 
 async def fetch_profile(key):
     """Получить профиль через авторизованный GraphQL."""
-    async with Account(api_key=key) as acc:
+    async with open_account(key) as acc:
         try:
             data = await acc.graphql.execute(
                 """query Viewer {
@@ -278,7 +295,7 @@ async def get_my_items_from_account(acc):
 
 async def log_listing_audit(api_key):
     """Разовая проверка в логах: сколько всего объявлений и сколько из них показываются."""
-    async with Account(api_key=api_key) as acc:
+    async with open_account(api_key) as acc:
         user_id = await get_authenticated_viewer_id(acc)
         everything = await fetch_listings(acc, {"userId": user_id})
         shown = await get_my_items_from_account(acc)
@@ -333,7 +350,7 @@ def item_keyboard(items, selected):
     return kb.as_markup()
 
 async def get_my_items(api_key):
-    async with Account(api_key=api_key) as acc:
+    async with open_account(api_key) as acc:
         items = await get_my_items_from_account(acc)
         log.info("Loaded %s own Playerok listings", len(items))
         return items
@@ -634,7 +651,7 @@ async def start(m: Message):
     except Exception:
         log.exception("Startup profile check failed")
     await m.answer(
-        "Playerok Universal 4.0\nПодключи API-ключ Playerok один раз, чтобы начать работу.",
+        "Playerok Universal 4.0\nНажми «📧 Вход по email», чтобы начать работу.",
         reply_markup=menu(m.from_user.id)
     )
 
@@ -657,13 +674,22 @@ async def key_receiver(m: Message):
     try:
         p = await fetch_profile(key)
         save_key(uid, key, p["username"])
-        await m.answer(f"🟢 Подключено: <b>{p['username']}</b>", reply_markup=menu(), parse_mode="HTML")
+        note = "\nПока есть вход по email, бот работает через него." if sessions.exists(uid) else ""
+        await m.answer(f"🟢 Подключено: <b>{p['username']}</b>{note}", reply_markup=menu(), parse_mode="HTML")
     except Exception:
         log.exception("Playerok API-key validation failed")
         await m.answer("Не удалось проверить ключ. Проверь его срок действия и доступ API.", reply_markup=menu())
 
-forget_email_session = email_login.register(
-    dp, db=db, cipher=cipher, is_admin=is_admin, waiting_key=waiting_key)
+async def apply_credentials(uid):
+    """Перезапустить автоответчик после смены способа доступа."""
+    task = autoresponder_tasks.pop(uid, None)
+    if task and not task.done():
+        task.cancel()
+    if setting("autoresponder", "0") == "1" and get_key(uid):
+        start_autoresponder(uid, plugin_services.bot)
+
+email_login.register(
+    dp, sessions=sessions, is_admin=is_admin, waiting_key=waiting_key, on_change=apply_credentials)
 
 @dp.callback_query(F.data == "profile")
 async def profile(c: CallbackQuery):
@@ -690,7 +716,7 @@ async def sales(c: CallbackQuery):
         if not key:
             await c.message.answer("Сначала подключи аккаунт Playerok.", reply_markup=menu())
             return
-        async with Account(api_key=key) as acc:
+        async with open_account(key) as acc:
             page = await search_sales(acc, 10)
         rows = []
         for deal in page:
@@ -840,7 +866,7 @@ async def toggle_raise_reminders(c: CallbackQuery):
 
 async def get_paid_raise_details(api_key: str, item_id: str):
     """Fetch the current listing and the first available paid promotion tariff."""
-    async with Account(api_key=api_key) as acc:
+    async with open_account(api_key) as acc:
         item = await acc.items.get(item_id=item_id)
         statuses = await acc.items.priority_statuses(item.price, item_id=item.id)
         paid = next((status for status in statuses if not bool(getattr(status, "is_free", False))), None)
@@ -887,7 +913,7 @@ async def accept_raise_reminder(c: CallbackQuery):
             await c.message.edit_text("Не найден доступный платный тариф. Списание не выполнено.")
             return
         # Re-check the current tariff immediately before charging; use only the tariff just fetched.
-        async with Account(api_key=api_key) as acc:
+        async with open_account(api_key) as acc:
             current_item = await acc.items.get(item_id=item_id)
             current_statuses = await acc.items.priority_statuses(current_item.price, item_id=current_item.id)
             current_paid = next((x for x in current_statuses
@@ -1214,7 +1240,7 @@ async def autoresponder_worker(uid: int, bot: Bot):
             if not key:
                 log.warning("Auto-responder stopped: Playerok account is disconnected")
                 break
-            async with Account(api_key=key) as acc:
+            async with open_account(key) as acc:
                 viewer_id = await get_authenticated_viewer_id(acc)
                 # У сообщения из WebSocket-подписки нет chat_id, поэтому опрашиваем чаты.
                 poller = acc.polling(interval=10)
@@ -1326,7 +1352,7 @@ async def disconnect(c: CallbackQuery):
         conn.execute("DELETE FROM account WHERE telegram_id=?", (c.from_user.id,))
         conn.commit()
     await email_login.cancel(c.from_user.id)
-    forget_email_session(c.from_user.id)
+    sessions.forget(c.from_user.id)
     await c.message.answer("Аккаунт отключён.", reply_markup=menu())
     await c.answer()
 
@@ -1380,7 +1406,7 @@ async def account_events_worker(bot: Bot):
             await asyncio.sleep(30)
             continue
         try:
-            async with Account(api_key=key) as acc:
+            async with open_account(key) as acc:
                 event_names = ("NEW_DEAL", "DEAL_UPDATED")
                 event_types = [getattr(EventType, n, None) for n in event_names]
                 event_types = [e for e in event_types if e is not None]
@@ -1426,8 +1452,17 @@ async def account_events_worker(bot: Bot):
 
                 for event_type in event_types:
                     listener.on(event_type)(on_deal)
-                log.info("Playerok deal listener started; events=%s", [str(e) for e in event_types])
-                await listener.run()
+                log.info("Playerok deal listener started; source=%s; events=%s",
+                         "email" if key == EMAIL_SESSION else "api-key", [str(e) for e in event_types])
+                run = asyncio.create_task(listener.run())
+                try:
+                    # После входа или отключения слушатель пересоздаётся с новым доступом.
+                    while not run.done() and get_key(ADMIN_ID) == key:
+                        await asyncio.wait({run}, timeout=5)
+                    if run.done():
+                        run.result()
+                finally:
+                    run.cancel()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1508,7 +1543,7 @@ async def review_poll_worker(bot: Bot):
             if setting("deal_notifications_enabled", "1") == "1":
                 key = get_key(ADMIN_ID) if ADMIN_ID else None
                 if key:
-                    async with Account(api_key=key) as acc:
+                    async with open_account(key) as acc:
                         page = await search_sales(acc, 30)
                         log.info("Sales query OK: %s deals, directions=%s", len(page),
                                  dict(Counter(_enum_text(_value(d, "direction")) for d in page)))
@@ -1629,6 +1664,13 @@ async def main():
     db().close()
     bot = Bot(BOT_TOKEN)
     services = Services(bot)
+
+    async def session_expired(uid, username):
+        await bot.send_message(
+            uid, "⚠️ Email-сессия Playerok истекла. Нажми «📧 Вход по email» и войди заново.",
+            reply_markup=menu(uid))
+
+    sessions.on_expired = session_expired
     sync_bundled_plugins()
     await load_plugins(dp, services)
     if ADMIN_ID and setting("autoresponder", "0") == "1" and get_key(ADMIN_ID):
