@@ -10,6 +10,7 @@ import logging
 import time
 from types import SimpleNamespace
 
+import httpx
 from PlayerokAPI import Account, EventType
 from PlayerokAPI.exceptions import GraphQLError, PlayerokError, UnauthorizedError
 from PlayerokAPI.transport import GraphQLTransport
@@ -20,6 +21,27 @@ SITE_GRAPHQL_URL = "https://playerok.com/graphql"
 VIEWER_QUERY = "query Viewer { viewer { id username } }"
 CHECK_EVERY = 60
 DEALS_POLL_INTERVAL = 30
+
+
+async def retry_connect(call, attempts=3):
+    """Повторить запрос, если соединение не установилось.
+
+    Только в этом случае запрос точно не дошёл до Playerok, поэтому повтор
+    безопасен и для списаний, и для отправки сообщений.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return await call()
+        except Exception as exc:
+            if attempt == attempts or not never_sent(exc):
+                raise
+            log.warning("Could not connect to Playerok, retrying (%s/%s)", attempt, attempts - 1)
+            await asyncio.sleep(attempt)
+
+
+def never_sent(exc):
+    failures = (httpx.ConnectTimeout, httpx.ConnectError)
+    return isinstance(exc, failures) or isinstance(exc.__cause__, failures)
 
 
 class SessionExpired(PlayerokError):
@@ -55,7 +77,8 @@ class SiteGraphQL(GraphQLTransport):
     async def _raw(self, query, variables=None, **kwargs):
         # Вход по cookie: ключа и заголовка Authorization у этой сессии нет.
         kwargs["auth"] = False
-        return await super().execute(query, variables, **kwargs)
+        send = super().execute
+        return await retry_connect(lambda: send(query, variables, **kwargs))
 
     async def viewer(self):
         data = await self._raw(VIEWER_QUERY, operation_name="Viewer")
@@ -69,7 +92,7 @@ class SiteGraphQL(GraphQLTransport):
         http = self._account.http
         try:
             # None: refresh-cookie отвергнута. Сетевые сбои уходят исключением выше.
-            renewed = await self._account.auth_service.refresh()
+            renewed = await retry_connect(self._account.auth_service.refresh)
         finally:
             # Библиотека иначе начала бы слать access как Bearer, сайт так не делает.
             http._token = http._access = None

@@ -16,14 +16,18 @@ from aiogram import F
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+import httpx
 from PlayerokAPI import Account
-from PlayerokAPI.exceptions import PlayerokError
+from PlayerokAPI.exceptions import NetworkError, PlayerokError, RequestTimeoutError
 
-from site_session import SITE_GRAPHQL_URL, VIEWER_QUERY, SessionExpired, dump_cookies
+from site_session import (SITE_GRAPHQL_URL, VIEWER_QUERY, SessionExpired, dump_cookies,
+                          never_sent, retry_connect)
 
 log = logging.getLogger("playerok-universal.email-login")
 
 OTP_COOLDOWN = 60
+# Сервис входа Playerok иногда отвечает дольше стандартных 20 секунд.
+LOGIN_TIMEOUT = httpx.Timeout(45, connect=15)
 PENDING_TTL = 600
 MAX_CODE_ATTEMPTS = 3
 
@@ -66,7 +70,7 @@ def register(dp, *, sessions, is_admin, waiting_key, on_change, account_factory=
         return kb.as_markup()
 
     async def finish(uid, acc, message):
-        viewer = await site_viewer(acc)
+        viewer = await retry_connect(lambda: site_viewer(acc))
         if not viewer:
             log.warning("Email login: code accepted, but the site did not return a profile")
             await message.answer(
@@ -143,21 +147,31 @@ def register(dp, *, sessions, is_admin, waiting_key, on_change, account_factory=
             state["step"] = "busy"
             _last_request[uid] = time.time()
             acc = account_factory()
+            acc.http.client.timeout = LOGIN_TIMEOUT
+            reply = "✉️ Запрос принят. Введи 6-значный код из письма."
+            await m.answer("⏳ Запрашиваю код, это может занять до минуты…")
             try:
-                await acc.auth_service.send_otp(text)
+                await retry_connect(lambda: acc.auth_service.send_otp(text))
             except Exception as exc:
                 log.warning("Email code request failed: %s", _describe(exc))
-                await acc.aclose()
-                pending.pop(uid, None)
-                return await m.answer(
-                    f"❌ Playerok не принял запрос кода: {_describe(exc)}",
-                    reply_markup=keyboard(),
-                )
+                if isinstance(exc, RequestTimeoutError) and not never_sent(exc):
+                    # Запрос ушёл, ответа нет: письмо могло отправиться.
+                    reply = ("⏳ Playerok не ответил вовремя, но письмо могло уйти. "
+                             "Если код пришёл, введи его. Если нет, начни заново через минуту.")
+                else:
+                    await acc.aclose()
+                    pending.pop(uid, None)
+                    if never_sent(exc):
+                        _last_request.pop(uid, None)
+                        reason = "Не удалось соединиться с Playerok. Попробуй ещё раз чуть позже."
+                    else:
+                        reason = f"Playerok не принял запрос кода: {_describe(exc)}"
+                    return await m.answer(f"❌ {reason}", reply_markup=keyboard())
             pending[uid] = {
                 "step": "code", "email": text, "account": acc,
                 "attempts": 0, "started": time.time(),
             }
-            return await m.answer("✉️ Запрос принят. Введи 6-значный код из письма.")
+            return await m.answer(reply)
 
         if not re.fullmatch(r"\d{6}", text):
             return await m.answer("Код состоит из 6 цифр.")
@@ -165,15 +179,20 @@ def register(dp, *, sessions, is_admin, waiting_key, on_change, account_factory=
         state["step"] = "busy"
         try:
             if step == "code":
-                result = await acc.auth_service.confirm_otp(state["email"], text)
+                result = await retry_connect(
+                    lambda: acc.auth_service.confirm_otp(state["email"], text))
                 if result.requires_two_factor:
                     state.update(step="totp", second_factor=result, attempts=0)
                     return await m.answer("🔐 Введи код из приложения-аутентификатора.")
             else:
-                await acc.auth_service.confirm_second_factor(state["second_factor"], text)
+                await retry_connect(
+                    lambda: acc.auth_service.confirm_second_factor(state["second_factor"], text))
             await finish(uid, acc, m)
         except Exception as exc:
             log.warning("Email login step %s failed: %s", step, _describe(exc))
+            if isinstance(exc, (NetworkError, RequestTimeoutError)):
+                state["step"] = step
+                return await m.answer("⏳ Playerok не ответил. Отправь код ещё раз.")
             state["attempts"] += 1
             rejected = isinstance(exc, PlayerokError) and getattr(exc, "status_code", None) == 400
             if rejected and state["attempts"] < MAX_CODE_ATTEMPTS:
