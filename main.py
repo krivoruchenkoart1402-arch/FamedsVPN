@@ -1,16 +1,19 @@
-import asyncio, importlib.util, logging, os, sqlite3, shutil, html
+import asyncio, importlib.util, logging, os, sqlite3, shutil, html, sys
 from pathlib import Path
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart
 from aiogram.types import Message, CallbackQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from cryptography.fernet import Fernet, InvalidToken
-from PlayerokAPI import Account, EventType, MessageEvent
+from cryptography.fernet import Fernet
+from PlayerokAPI import Account, EventType
+from PlayerokAPI.enums import ItemDealDirection, ItemStatus
+from PlayerokAPI.exceptions import (
+    ForbiddenError, PlayerokError, RateLimitError, UnauthorizedError,
+)
 from PlayerokAPI.types import Page, ItemProfile
 import json
-from datetime import datetime
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, stream=sys.stdout)
 log = logging.getLogger("playerok-universal")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or "0")
@@ -146,63 +149,86 @@ async def fetch_profile(key):
                 ) from basic_error
 
 
-async def get_my_items_from_account(acc):
-    """Получить объявления текущего аккаунта через авторизованный GraphQL."""
-    # Не используем acc.get_me(): REST-маршрут профиля в текущей версии
-    # Playerok API отвечает 404. Берём ID из того же GraphQL Viewer,
-    # который используется при проверке подключения.
-    viewer_data = await acc.graphql.execute(
+async def get_viewer_id(acc):
+    """ID авторизованного пользователя через GraphQL Viewer.
+
+    acc.get_me() не используем: REST-маршрут /viewer отвечает 404.
+    """
+    data = await acc.graphql.execute(
         "query Viewer { viewer { id username } }",
         operation_name="Viewer",
         auth=True,
     )
-    viewer = (viewer_data or {}).get("viewer")
+    viewer = (data or {}).get("viewer")
     if not viewer or not viewer.get("id"):
         raise RuntimeError("Playerok не вернул ID авторизованного пользователя (Viewer)")
-    user_id = viewer["id"]
+    return viewer["id"]
 
-    query = """
-    query Items($filter: ItemFilter, $pagination: Pagination, $sort: Sort) {
-        items(filter: $filter, pagination: $pagination, sort: $sort) {
-            edges { node {
-                __typename id slug name price rawPrice status priority
-                game { id slug name type }
-                category { id slug name }
-                user { id username avatarURL }
-                attachment { id url }
-            } }
-            pageInfo { startCursor endCursor hasNextPage hasPreviousPage }
-            totalCount
-        }
+
+ITEMS_QUERY = """
+query Items($filter: ItemFilter, $pagination: Pagination, $sort: Sort) {
+    items(filter: $filter, pagination: $pagination, sort: $sort) {
+        edges { node {
+            __typename id slug name price rawPrice status priority
+            game { id slug name type }
+            category { id slug name }
+            user { id username avatarURL }
+            attachment { id url }
+        } }
+        pageInfo { startCursor endCursor hasNextPage hasPreviousPage }
+        totalCount
     }
-    """
+}
+"""
+
+
+async def fetch_items(acc, item_filter):
+    """Все страницы выдачи items по заданному фильтру."""
     result = []
     cursor = None
     seen_cursors = set()
     for _ in range(100):
+        pagination = {"first": 24}
+        if cursor:
+            pagination["after"] = cursor
         data = await acc.graphql.execute(
-            query,
-            {
-                "filter": {"userId": user_id},
-                "pagination": {"first": 24, "after": cursor},
-                "sort": None,
-            },
+            ITEMS_QUERY,
+            {"filter": item_filter, "pagination": pagination},
             operation_name="Items",
             auth=True,
         )
-        connection = (data or {}).get("items") or {}
-        page = Page.from_connection(connection, ItemProfile)
+        page = Page.from_connection((data or {}).get("items") or {}, ItemProfile)
         result.extend(page.items)
         next_cursor = page.end_cursor
         if not page.has_next_page or not next_cursor or next_cursor in seen_cursors:
             break
         seen_cursors.add(next_cursor)
         cursor = next_cursor
-    unique = {}
-    for item in result:
-        if item.id:
-            unique[str(item.id)] = item
-    return list(unique.values())
+    return result
+
+
+def only_active(items):
+    """Только APPROVED, без дублей. Неизвестный или пустой статус не проходит."""
+    return list({
+        str(item.id): item for item in items
+        if item.id and item.status == ItemStatus.APPROVED
+    }.values())
+
+
+async def get_my_items_from_account(acc):
+    """Активные объявления текущего аккаунта."""
+    user_id = await get_viewer_id(acc)
+    try:
+        items = await fetch_items(acc, {"userId": user_id, "status": ItemStatus.APPROVED.value})
+    except (ForbiddenError, UnauthorizedError, RateLimitError):
+        raise
+    except PlayerokError as exc:
+        log.warning("Items: server status filter failed (%s), filtering locally", type(exc).__name__)
+        items = await fetch_items(acc, {"userId": user_id})
+    active = only_active(items)
+    log.info("Items: received=%s active=%s dropped=%s",
+             len(items), len(active), len(items) - len(active))
+    return active
 
 def selected_item_ids():
     try:
@@ -213,28 +239,22 @@ def selected_item_ids():
 def save_selected_item_ids(ids):
     set_setting("selected_item_ids", json.dumps(sorted(ids)))
 
-def item_keyboard(items, selected):
+ITEMS_PER_PAGE = 40  # Telegram принимает не более 100 кнопок в клавиатуре
+
+def item_keyboard(items, selected, page=0):
+    pages = max(1, (len(items) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
+    page = max(0, min(page, pages - 1))
     kb = InlineKeyboardBuilder()
-    for item in items:
-        item_id = str(getattr(item, "id", ""))
-        if not item_id:
-            continue
-        name = str(getattr(item, "name", "Без названия"))[:27]
-        price = money(getattr(item, "price", None))
-        status = getattr(item, "status", None)
-        status_text = getattr(status, "name", str(status or ""))
-        status_labels = {
-            "APPROVED": "активно", "PENDING_APPROVAL": "на проверке",
-            "PENDING_MODERATION": "модерация", "DECLINED": "отклонено",
-            "BLOCKED": "блок", "EXPIRED": "истекло", "SOLD": "продано",
-            "DRAFT": "черновик",
-        }
-        status_text = status_labels.get(status_text, status_text[:12])
+    for item in items[page * ITEMS_PER_PAGE:(page + 1) * ITEMS_PER_PAGE]:
+        item_id = str(item.id)
+        name = str(item.name or "Без названия")[:27]
         mark = "☑️" if item_id in selected else "⬜"
-        label = f"{mark} {name} · {price}"
-        if status_text:
-            label += f" · {status_text}"
-        kb.button(text=label[:64], callback_data=f"itemtoggle:{item_id}")
+        label = f"{mark} {name} · {money(item.price)}"
+        kb.button(text=label[:64], callback_data=f"itemtoggle:{page}:{item_id}")
+    if page > 0:
+        kb.button(text=f"◀️ Страница {page} из {pages}", callback_data=f"itemspage:{page - 1}")
+    if page < pages - 1:
+        kb.button(text=f"▶️ Страница {page + 2} из {pages}", callback_data=f"itemspage:{page + 1}")
     kb.button(text="ℹ️ Поднятие объявлений", callback_data="raise_selected")
     kb.button(text="🔄 Обновить список", callback_data="items")
     kb.button(text="⬅️ Главное меню", callback_data="home")
@@ -243,9 +263,16 @@ def item_keyboard(items, selected):
 
 async def get_my_items(api_key):
     async with Account(api_key=api_key) as acc:
-        items = await get_my_items_from_account(acc)
-        log.info("Loaded %s own Playerok listings", len(items))
-        return items
+        return await get_my_items_from_account(acc)
+
+NOT_CONNECTED = "Аккаунт Playerok не подключён. Нажми «🔑 Подключить / сменить ключ»."
+
+async def require_key(c: CallbackQuery):
+    key = get_key(c.from_user.id)
+    if not key:
+        await c.message.answer(NOT_CONNECTED, reply_markup=menu())
+        await c.answer()
+    return key
 
 @dp.message(CommandStart())
 async def start(m: Message):
@@ -256,10 +283,10 @@ async def start(m: Message):
         key = get_key(m.from_user.id)
         if key:
             p = await fetch_profile(key)
-            await m.answer(f"🟢 Playerok подключён: <b>{p['username']}</b>", reply_markup=menu(), parse_mode="HTML")
+            await m.answer(f"🟢 Playerok подключён: <b>{html.escape(p['username'])}</b>", reply_markup=menu(), parse_mode="HTML")
             return
     except Exception: log.exception("Startup profile check failed")
-    await m.answer("Playerok Universal 2.0\nПодключи API-ключ Playerok. Ключ хранится зашифрованным.", reply_markup=menu())
+    await m.answer("Playerok Universal 2.1\nПодключи API-ключ Playerok. Ключ хранится зашифрованным.", reply_markup=menu())
 
 @dp.callback_query(F.data == "connect")
 async def connect(c: CallbackQuery):
@@ -279,7 +306,7 @@ async def key_receiver(m: Message):
     try:
         p = await fetch_profile(key)
         save_key(uid, key, p["username"])
-        await m.answer(f"🟢 Подключено: <b>{p['username']}</b>", reply_markup=menu(), parse_mode="HTML")
+        await m.answer(f"🟢 Подключено: <b>{html.escape(p['username'])}</b>", reply_markup=menu(), parse_mode="HTML")
     except Exception:
         log.exception("Playerok API-key validation failed")
         await m.answer("Не удалось проверить ключ. Проверь его срок действия и доступ API.", reply_markup=menu())
@@ -287,10 +314,12 @@ async def key_receiver(m: Message):
 @dp.callback_query(F.data == "profile")
 async def profile(c: CallbackQuery):
     if not is_admin(c.from_user.id): return await c.answer("Нет доступа", show_alert=True)
+    key = await require_key(c)
+    if not key: return
     try:
-        p = await fetch_profile(get_key(c.from_user.id))
+        p = await fetch_profile(key)
         await c.message.answer(
-            f"👤 <b>{p['username']}</b>\nДоступно: <b>{money(p['available'])}</b>\n"
+            f"👤 <b>{html.escape(p['username'])}</b>\nДоступно: <b>{money(p['available'])}</b>\n"
             f"Заморожено: <b>{money(p['frozen'])}</b>\nОжидает: <b>{money(p['pending'])}</b>\n"
             f"Рейтинг: {p['rating'] if p['rating'] is not None else '—'}",
             parse_mode="HTML", reply_markup=menu())
@@ -300,32 +329,55 @@ async def profile(c: CallbackQuery):
         await c.message.answer("Не удалось получить профиль или баланс. Подробность — в Railway Logs.", reply_markup=menu())
         await c.answer("Ошибка API")
 
+async def fetch_sales(acc):
+    """Последние продажи. 403 пробрасывается наверх, а не превращается в пустой список."""
+    base = {"direction": ItemDealDirection.OUT.value}
+    try:
+        return await acc.deals.search(filter=base, first=10)
+    except ForbiddenError as denied:
+        log.warning("Sales: query Deals(direction=OUT) returned 403")
+        # Тот же запрос тем же ключом, явно ограниченный своими сделками.
+        user_id = await get_viewer_id(acc)
+        try:
+            page = await acc.deals.search(filter={**base, "userId": user_id}, first=10)
+        except PlayerokError as exc:
+            log.warning("Sales: query Deals(direction=OUT, userId=own) failed: %s", exc)
+            raise denied from exc
+        log.info("Sales: query Deals(direction=OUT, userId=own) succeeded")
+        return page
+
+def format_sales(page):
+    rows = []
+    for deal in page:
+        item_name = html.escape(str(getattr(deal.item, "name", None) or "Товар"))
+        status = html.escape(str(getattr(deal.status, "value", deal.status) or "?"))
+        price = getattr(deal.transaction, "value", None)
+        rows.append(f"• {item_name} — {status} — {money(price)}")
+    return "<b>Последние продажи</b>\n" + ("\n".join(rows) if rows else "Продаж пока нет.")
+
 @dp.callback_query(F.data == "sales")
 async def sales(c: CallbackQuery):
     if not is_admin(c.from_user.id): return await c.answer("Нет доступа", show_alert=True)
+    key = await require_key(c)
+    if not key: return
     try:
-        async with Account(api_key=get_key(c.from_user.id)) as acc:
-            from PlayerokAPI.enums import ItemDealDirection
-            page = await acc.deals.search(
-                filter={"direction": ItemDealDirection.OUT.value},
-                first=10,
-            )
-            rows = []
-            for deal in page:
-                item = getattr(deal, "item", None)
-                transaction = getattr(deal, "transaction", None)
-                item_name = html.escape(str(getattr(item, "name", "Товар")))
-                deal_status = html.escape(str(getattr(deal, "status", "?")))
-                price = getattr(transaction, "value", None)
-                rows.append(f"• {item_name} — {deal_status} — {money(price)}")
-        await c.message.answer("<b>Последние продажи</b>\n" + ("\n".join(rows) if rows else "Продаж пока нет."), parse_mode="HTML", reply_markup=menu())
+        async with Account(api_key=key) as acc:
+            page = await fetch_sales(acc)
+        log.info("Sales: loaded %s deals", len(page))
+        await c.message.answer(format_sales(page), parse_mode="HTML", reply_markup=menu())
         await c.answer()
+    except ForbiddenError:
+        log.warning("Sales: access denied by Playerok (403, GraphQL operation Deals)")
+        await c.message.answer(
+            "🚫 Playerok запрещает этому API-ключу доступ к списку продаж (HTTP 403). "
+            "Это не значит, что продаж нет. Посмотреть их можно на сайте Playerok; "
+            "о доступе по API спрашивай поддержку площадки.",
+            reply_markup=menu())
+        await c.answer("Нет доступа к продажам")
     except Exception as exc:
         log.exception("Sales request failed")
         await c.message.answer(
-            f"Не удалось загрузить продажи ({type(exc).__name__}). "
-            "Если Playerok возвращает HTTP 403, запрос блокируется площадкой; "
-            "это нельзя исправить заменой Telegram-токена.",
+            f"Не удалось загрузить продажи ({type(exc).__name__}). Подробности — в Railway Logs.",
             reply_markup=menu())
         await c.answer("Ошибка")
 
@@ -338,16 +390,16 @@ async def go_home(c: CallbackQuery):
 @dp.callback_query(F.data == "items")
 async def items_list(c: CallbackQuery):
     if not is_admin(c.from_user.id): return await c.answer("Нет доступа", show_alert=True)
+    key = await require_key(c)
+    if not key: return
     try:
-        products = await get_my_items(get_key(c.from_user.id))
+        products = await get_my_items(key)
         selected = selected_item_ids()
-        live_ids = {str(getattr(x, "id", "")) for x in products}
-        selected.intersection_update(live_ids)
+        selected.intersection_update({str(x.id) for x in products})
         save_selected_item_ids(selected)
-        lines = [f"Отмечено: <b>{len(selected)}</b> из {len(products)} показанных товаров.",
-                 "Объявления загружены автоматически из аккаунта Playerok.",
-                 "Нажми на товар, чтобы выбрать его или снять выбор.",
-                 "Ручной ввод ID не нужен."]
+        lines = [f"Активных: <b>{len(products)}</b>. Отмечено: <b>{len(selected)}</b>.",
+                 "Нажми на товар, чтобы выбрать его или снять выбор."
+                 if products else "Активных объявлений сейчас нет."]
         await c.message.answer("📦 <b>Мои объявления</b>\n\n" + "\n".join(lines),
                                parse_mode="HTML", reply_markup=item_keyboard(products, selected))
         await c.answer()
@@ -358,27 +410,48 @@ async def items_list(c: CallbackQuery):
             reply_markup=menu())
         await c.answer("Ошибка загрузки")
 
+@dp.callback_query(F.data.startswith("itemspage:"))
+async def items_page(c: CallbackQuery):
+    if not is_admin(c.from_user.id): return await c.answer("Нет доступа", show_alert=True)
+    key = await require_key(c)
+    if not key: return
+    await c.answer()
+    try:
+        products = await get_my_items(key)
+        page = int(c.data.split(":", 1)[1])
+        await c.message.edit_reply_markup(
+            reply_markup=item_keyboard(products, selected_item_ids(), page))
+    except Exception:
+        log.exception("Items page failed")
+        await c.message.answer("Не удалось открыть страницу. Обнови список.", reply_markup=menu())
+
 @dp.callback_query(F.data.startswith("itemtoggle:"))
 async def toggle_item(c: CallbackQuery):
     if not is_admin(c.from_user.id): return await c.answer("Нет доступа", show_alert=True)
-    item_id = c.data.split(":", 1)[1]
-    selected = selected_item_ids()
-    if item_id in selected:
-        selected.remove(item_id)
-        message = "Товар убран из списка"
-    else:
-        selected.add(item_id)
-        message = "Товар добавлен в список"
-    save_selected_item_ids(selected)
-    await c.answer(message)
+    key = await require_key(c)
+    if not key: return
+    parts = c.data.split(":")
+    if len(parts) != 3:  # кнопка из сообщения старой версии
+        return await c.answer("Список устарел, нажми «Обновить»", show_alert=True)
+    page, item_id = int(parts[1]), parts[2]
     try:
-        products = await get_my_items(get_key(c.from_user.id))
-        live_ids = {str(getattr(x, "id", "")) for x in products}
-        selected.intersection_update(live_ids)
+        products = await get_my_items(key)
+        live_ids = {str(x.id) for x in products}
+        selected = selected_item_ids() & live_ids
+        if item_id not in live_ids:
+            message = "Объявление больше не активно"
+        elif item_id in selected:
+            selected.remove(item_id)
+            message = "Товар убран из списка"
+        else:
+            selected.add(item_id)
+            message = "Товар добавлен в список"
         save_selected_item_ids(selected)
-        await c.message.edit_reply_markup(reply_markup=item_keyboard(products, selected))
+        await c.answer(message)
+        await c.message.edit_reply_markup(reply_markup=item_keyboard(products, selected, page))
     except Exception:
-        log.exception("Item selection refresh failed")
+        log.exception("Item selection failed")
+        await c.message.answer("Не удалось обновить выбор. Обнови список.", reply_markup=menu())
 
 @dp.callback_query(F.data == "raise_selected")
 async def raise_selected_info(c: CallbackQuery):
@@ -427,6 +500,24 @@ async def receive_plugin(m: Message, bot: Bot):
         log.exception("Plugin upload rejected")
         await m.answer(f"Не удалось принять Python-файл: {type(e).__name__}")
 
+def pick_reply(text, is_new_chat):
+    incoming = (text or "").strip().lower()
+    rules = (
+        (("привет", "здравствуйте", "добрый день"),
+         "Здравствуйте! Чем могу помочь?"),
+        (("цена", "сколько стоит", "стоимость"),
+         "Цена указана в объявлении. Если остались вопросы — напишите."),
+        (("гарантия", "возврат"),
+         "Условия сделки и гарантии указаны в объявлении. Могу уточнить вопрос."),
+        (("в наличии", "есть ли", "актуально"),
+         "Здравствуйте! Объявление актуально. Если есть вопросы — напишите."),
+    )
+    reply = next((answer for keys, answer in rules
+                  if any(word in incoming for word in keys)), None)
+    if reply is None and is_new_chat:
+        reply = "Здравствуйте! Спасибо за сообщение. Чем могу помочь?"
+    return reply
+
 async def autoresponder_worker(uid: int, bot: Bot):
     greeted_chats = set()
     last_answer_at = {}
@@ -437,46 +528,31 @@ async def autoresponder_worker(uid: int, bot: Bot):
                 log.warning("Auto-responder stopped: Playerok account is disconnected")
                 break
             async with Account(api_key=key) as acc:
-                me = await acc.get_me()
-                listener = acc.listener(events=[EventType.NEW_MESSAGE])
-
-                @listener.on(EventType.NEW_MESSAGE)
-                async def on_message(event: MessageEvent):
+                my_id = await get_viewer_id(acc)
+                log.info("Auto-responder polling started for Telegram admin %s", uid)
+                # Поллинг, а не WebSocket: у событий подписки нет chat_id,
+                # и отвечать по ним некуда.
+                async for event in acc.polling(interval=10.0).events():
+                    if event.type != EventType.NEW_MESSAGE:
+                        continue
                     message = event.message
                     if (message is None or not message.chat_id or message.is_system
-                            or message.author_id == me.id):
-                        return
+                            or message.author_id == my_id):
+                        continue
                     chat_id = str(message.chat_id)
                     now = asyncio.get_running_loop().time()
-                    if now - last_answer_at.get(chat_id, 0) < 12:
-                        return
-                    incoming = (message.text or "").strip().lower()
-                    rules = (
-                        (("привет", "здравствуйте", "добрый день"),
-                         "Здравствуйте! Чем могу помочь?"),
-                        (("цена", "сколько стоит", "стоимость"),
-                         "Цена указана в объявлении. Если остались вопросы — напишите."),
-                        (("гарантия", "возврат"),
-                         "Условия сделки и гарантии указаны в объявлении. Могу уточнить вопрос."),
-                        (("в наличии", "есть ли", "актуально"),
-                         "Здравствуйте! Объявление актуально. Если есть вопросы — напишите."),
-                    )
-                    reply = next((answer for keys, answer in rules
-                                  if any(word in incoming for word in keys)), None)
-                    if reply is None and chat_id not in greeted_chats:
-                        reply = "Здравствуйте! Спасибо за сообщение. Чем могу помочь?"
+                    if now - last_answer_at.get(chat_id, float("-inf")) < 12:
+                        continue
+                    reply = pick_reply(message.text, chat_id not in greeted_chats)
                     if not reply:
-                        return
+                        continue
                     try:
-                        await acc.send_message(message.chat_id, reply)
+                        await acc.send_message(chat_id, reply)
                         greeted_chats.add(chat_id)
                         last_answer_at[chat_id] = now
                         log.info("Auto-replied in chat %s", chat_id)
                     except Exception:
                         log.exception("Auto-reply send failed for chat %s", chat_id)
-
-                log.info("Auto-responder listener started for Telegram admin %s", uid)
-                await listener.run()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -513,15 +589,24 @@ async def settings(c: CallbackQuery):
 async def toggle_autoresponder(c: CallbackQuery, bot: Bot):
     if not is_admin(c.from_user.id): return await c.answer("Нет доступа", show_alert=True)
     enabled = setting("autoresponder", "0") != "1"
-    set_setting("autoresponder", "1" if enabled else "0")
     task = autoresponder_tasks.get(c.from_user.id)
     if enabled:
-        if not get_key(c.from_user.id):
-            set_setting("autoresponder", "0")
+        key = get_key(c.from_user.id)
+        if not key:
             return await c.answer("Сначала подключи Playerok", show_alert=True)
+        try:
+            async with Account(api_key=key) as acc:
+                await acc.chats.search(first=1)
+        except Exception as exc:
+            log.exception("Auto-responder chat access check failed")
+            return await c.answer(
+                f"Нет доступа к чатам Playerok ({type(exc).__name__}). Автоответчик не включён.",
+                show_alert=True)
+        set_setting("autoresponder", "1")
         start_autoresponder(c.from_user.id, bot)
         await c.answer("Автоответчик включён")
     else:
+        set_setting("autoresponder", "0")
         if task and not task.done():
             task.cancel()
         await c.answer("Автоответчик выключен")
