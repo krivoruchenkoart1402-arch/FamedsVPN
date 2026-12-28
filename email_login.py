@@ -8,7 +8,6 @@ E-mail и коды не сохраняются и не пишутся в лог�
 только зашифрованными (Fernet).
 """
 import html
-import json
 import logging
 import re
 import time
@@ -20,10 +19,10 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from PlayerokAPI import Account
 from PlayerokAPI.exceptions import PlayerokError
 
+from site_session import SITE_GRAPHQL_URL, VIEWER_QUERY, SessionExpired, dump_cookies
+
 log = logging.getLogger("playerok-universal.email-login")
 
-SITE_GRAPHQL_URL = "https://playerok.com/graphql"
-VIEWER_QUERY = "query viewer { viewer { id username } }"
 OTP_COOLDOWN = 60
 PENDING_TTL = 600
 MAX_CODE_ATTEMPTS = 3
@@ -48,65 +47,16 @@ async def site_viewer(acc):
     """Профиль по cookie-сессии так, как его запрашивает сайт. None: не вошли."""
     response = await acc.http.client.post(
         SITE_GRAPHQL_URL,
-        json={"operationName": "viewer", "query": VIEWER_QUERY, "variables": {}},
-        headers={"apollo-require-preflight": "true", "x-gql-op": "viewer"},
+        json={"operationName": "Viewer", "query": VIEWER_QUERY, "variables": {}},
+        headers={"apollo-require-preflight": "true", "x-gql-op": "Viewer"},
     )
     log.info("Site viewer check: HTTP %s", response.status_code)
     response.raise_for_status()
-    payload = response.json()
-    viewer = (payload.get("data") or {}).get("viewer")
+    viewer = (response.json().get("data") or {}).get("viewer")
     return viewer if viewer and viewer.get("id") else None
 
 
-def _dump_cookies(acc):
-    return [
-        {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
-        for c in acc.http.client.cookies.jar
-        if c.domain.lstrip(".").endswith("playerok.com")
-    ]
-
-
-def register(dp, *, db, cipher, is_admin, waiting_key, account_factory=Account):
-    def connection():
-        conn = db()
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS email_session(
-                telegram_id INTEGER PRIMARY KEY,
-                encrypted_cookies BLOB NOT NULL,
-                username TEXT NOT NULL,
-                updated_at INTEGER NOT NULL)"""
-        )
-        return conn
-
-    def save(uid, acc, username):
-        blob = cipher().encrypt(json.dumps(_dump_cookies(acc)).encode())
-        with connection() as conn:
-            conn.execute(
-                """INSERT INTO email_session VALUES(?,?,?,?)
-                   ON CONFLICT(telegram_id) DO UPDATE SET
-                     encrypted_cookies=excluded.encrypted_cookies,
-                     username=excluded.username, updated_at=excluded.updated_at""",
-                (uid, blob, username, int(time.time())),
-            )
-
-    def load(uid):
-        with connection() as conn:
-            row = conn.execute(
-                "SELECT encrypted_cookies FROM email_session WHERE telegram_id=?", (uid,)
-            ).fetchone()
-        if not row:
-            return None
-        acc = account_factory()
-        for cookie in json.loads(cipher().decrypt(row[0])):
-            acc.http.client.cookies.set(
-                cookie["name"], cookie["value"], domain=cookie["domain"], path=cookie["path"]
-            )
-        return acc
-
-    def forget(uid):
-        with connection() as conn:
-            conn.execute("DELETE FROM email_session WHERE telegram_id=?", (uid,))
-
+def register(dp, *, sessions, is_admin, waiting_key, on_change, account_factory=Account):
     def keyboard():
         kb = InlineKeyboardBuilder()
         kb.button(text="📧 Получить код на почту", callback_data="email_connect")
@@ -126,13 +76,12 @@ def register(dp, *, db, cipher, is_admin, waiting_key, account_factory=Account):
             )
             return
         username = viewer.get("username") or "—"
-        save(uid, acc, username)
+        sessions.save(uid, dump_cookies(acc), username)
         log.info("Email login verified against the site")
+        await on_change(uid)
         await message.answer(
             f"✅ Вход по email подтверждён: <b>{html.escape(username)}</b>\n"
-            "Сессия сохранена в зашифрованном виде.\n\n"
-            "Объявления, продажи, поднятие и автоответчик пока по-прежнему "
-            "работают только через API-ключ.",
+            "Бот теперь работает через эту сессию.",
             parse_mode="HTML",
             reply_markup=keyboard(),
         )
@@ -238,34 +187,23 @@ def register(dp, *, db, cipher, is_admin, waiting_key, account_factory=Account):
         if not is_admin(c.from_user.id):
             return await c.answer("Нет доступа", show_alert=True)
         await c.answer("Проверяю…")
-        uid = c.from_user.id
-        acc = None
+        acc = sessions.account(c.from_user.id)
+        if acc is None:
+            return await c.message.answer("Входа по email ещё не было.", reply_markup=keyboard())
         try:
-            acc = load(uid)
-            if acc is None:
-                return await c.message.answer("Входа по email ещё не было.", reply_markup=keyboard())
-            viewer = await site_viewer(acc)
-            if not viewer and await acc.auth_service.refresh():
-                viewer = await site_viewer(acc)
-            if not viewer:
-                return await c.message.answer(
-                    "⚠️ Сессия больше не действует. Войди по email заново.",
-                    reply_markup=keyboard(),
-                )
-            username = viewer.get("username") or "—"
-            save(uid, acc, username)
+            await acc.graphql.ensure(force=True)
+            viewer = await acc.graphql.viewer()
             await c.message.answer(
-                f"✅ Email-сессия действует: <b>{html.escape(username)}</b>",
+                f"✅ Email-сессия действует: <b>{html.escape((viewer or {}).get('username') or '—')}</b>",
                 parse_mode="HTML",
                 reply_markup=keyboard(),
+            )
+        except SessionExpired:
+            await c.message.answer(
+                "⚠️ Сессия больше не действует. Войди по email заново.", reply_markup=keyboard()
             )
         except Exception as exc:
             log.warning("Email session check failed: %s", _describe(exc))
             await c.message.answer(
                 f"❌ Не удалось проверить сессию: {_describe(exc)}", reply_markup=keyboard()
             )
-        finally:
-            if acc is not None:
-                await acc.aclose()
-
-    return forget
