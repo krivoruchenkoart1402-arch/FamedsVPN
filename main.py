@@ -11,6 +11,7 @@ from PlayerokAPI.exceptions import ForbiddenError
 from PlayerokAPI.enums import ItemDealDirection
 from PlayerokAPI.types import Page, ItemProfile
 import json, uuid, hashlib, urllib.request, urllib.error
+import email_login
 from datetime import datetime, timedelta, timezone
 
 logging.basicConfig(level=logging.INFO)
@@ -135,10 +136,11 @@ def menu(uid=None):
         ("📊 Статистика", "stats"),
         ("🧩 Плагины", "plugins"),
         ("⚙️ Настройки", "settings"),
+        ("📧 Вход по email", "email_menu"),
         ("🔑 Подключить / сменить ключ", "connect"),
         ("🔌 Отключить аккаунт", "disconnect")
     ]: kb.button(text=title, callback_data=data)
-    kb.adjust(2, 2, 2, 2, 2, 1)
+    kb.adjust(2, 2, 2, 2, 2, 2)
     return kb.as_markup()
 
 
@@ -622,6 +624,7 @@ async def start(m: Message):
             reply_markup=menu(m.from_user.id)
         )
         return
+    await email_login.cancel(m.from_user.id)
     try:
         key = get_key(m.from_user.id)
         if key:
@@ -638,6 +641,7 @@ async def start(m: Message):
 @dp.callback_query(F.data == "connect")
 async def connect(c: CallbackQuery):
     if not is_admin(c.from_user.id): return await c.answer("Нет доступа", show_alert=True)
+    await email_login.cancel(c.from_user.id)
     waiting_key.add(c.from_user.id)
     await c.message.answer("Отправь API-ключ Playerok сюда в личный чат. Сообщение с ключом будет удалено.")
     await c.answer()
@@ -657,6 +661,9 @@ async def key_receiver(m: Message):
     except Exception:
         log.exception("Playerok API-key validation failed")
         await m.answer("Не удалось проверить ключ. Проверь его срок действия и доступ API.", reply_markup=menu())
+
+forget_email_session = email_login.register(
+    dp, db=db, cipher=cipher, is_admin=is_admin, waiting_key=waiting_key)
 
 @dp.callback_query(F.data == "profile")
 async def profile(c: CallbackQuery):
@@ -1318,6 +1325,8 @@ async def disconnect(c: CallbackQuery):
     with db() as conn:
         conn.execute("DELETE FROM account WHERE telegram_id=?", (c.from_user.id,))
         conn.commit()
+    await email_login.cancel(c.from_user.id)
+    forget_email_session(c.from_user.id)
     await c.message.answer("Аккаунт отключён.", reply_markup=menu())
     await c.answer()
 
